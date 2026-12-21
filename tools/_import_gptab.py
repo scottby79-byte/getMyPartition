@@ -106,7 +106,7 @@ def process_and_upload():
         return
 
     # Recherche récursive de tous les fichiers .gp*
-    files = [f for f in LOCAL_ROOT_DIR.glob("**/*") if f.is_file() and f.suffix.lower() in ['.gp', '.gp3', '.gp4', '.gp5', '.gpx']]
+    files = [f for f in LOCAL_ROOT_DIR.glob("**/*") if f.is_file() and f.suffix.lower() in ['.gp', '.gp3', '.gp4', '.gp5', '.gpx','.gtp','.ptb']]
     total = len(files)
     
     print(f"Trouvé {total} fichiers Guitar Pro à traiter.")
