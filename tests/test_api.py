@@ -1,7 +1,7 @@
 """
 Tests unitaires pour l'application GetMyPartition.
 
-Tous les appels aux services externes (Songsterr, MongoDB Atlas, Supabase Storage,
+Tous les appels aux services externes (Songsterr, MongoDB Atlas, Backblaze B2 Storage,
 requêtes réseau sortantes urllib) sont bouchonnés (mockés) pour garantir des tests :
   - Déterministes (aucun besoin de réseau ni de clés API)
   - Ultra-rapides (< 1 seconde)
@@ -297,16 +297,16 @@ class TestDownloadAndSecurityAPI(BaseTestCase):
 
     @patch("sources.myguitarpro.get_song_gp_source")
     @patch("sources.myguitarpro.download_gp_file")
-    def test_download_supabase_authorized(self, mock_download, mock_get_source):
-        """Les URL signées Supabase (*.supabase.co) doivent être autorisées par la validation SSRF."""
+    def test_download_b2_authorized(self, mock_download, mock_get_source):
+        """Les URL présignées Backblaze B2 (*.backblazeb2.com) doivent être autorisées par la validation SSRF."""
         mock_get_source.return_value = {
             "artist": "Queen",
             "title": "Radio Ga Ga",
-            "source_url": "https://qwgqkhpgekgkbvkwuaqh.supabase.co/storage/v1/object/sign/bucket/song.gp4?token=fake",
+            "source_url": "https://s3.eu-central-003.backblazeb2.com/my-bucket/song.gp4?X-Amz-Signature=fake",
         }
 
         def fake_download(url, path):
-            Path(path).write_bytes(b"CONTENU_SUPABASE")
+            Path(path).write_bytes(b"CONTENU_BACKBLAZE")
             return Path(path)
         mock_download.side_effect = fake_download
 
@@ -351,7 +351,7 @@ class TestDownloadAndSecurityAPI(BaseTestCase):
 
     @patch("sources.myguitarpro.get_file_bytes")
     def test_tab_file_mygppro_nominal(self, mock_get_bytes):
-        """GET /api/tab-file pour mygppro sert le binaire issu de Supabase SDK."""
+        """GET /api/tab-file pour mygppro sert le binaire issu de Backblaze B2 (boto3)."""
         mock_get_bytes.return_value = (b"OCTETS_GUITARPRO", "mon_morceau.gp5")
 
         response = self.client.get("/api/tab-file?source=mygppro&id=mon_morceau.gp5")
@@ -474,6 +474,160 @@ class TestDownloadAndSecurityAPI(BaseTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data, b"GPROTAB_BIN_STREAM")
         self.assertEqual(response.headers.get("Content-Type"), "application/octet-stream")
+
+
+class TestSongsterrErrorHandling(BaseTestCase):
+    """Tests de gestion des blocages/erreurs HTTP sur le connecteur Songsterr."""
+
+    @patch("urllib.request.urlopen")
+    def test_search_songs_surfaces_challenge_required(self, mock_urlopen):
+        """HTTP 429 challenge_required ne doit pas être avalé silencieusement par search_songs."""
+        import urllib.error
+        from sources import songsterr
+
+        err = urllib.error.HTTPError(
+            url="https://www.songsterr.com/api/songs?pattern=metallica",
+            code=429,
+            msg="Too Many Requests",
+            hdrs={"X-Gate": "challenge"},
+            fp=io.BytesIO(b'{"error":"challenge_required","challenge_url":"/__gate/challenge?return=/"}'),
+        )
+        mock_urlopen.side_effect = err
+
+        with self.assertRaises(RuntimeError) as ctx:
+            songsterr.search_songs("metallica")
+
+        self.assertIn("challenge_required", str(ctx.exception))
+
+    @patch("urllib.request.urlopen")
+    def test_get_song_gp_source_surfaces_x_gate_header(self, mock_urlopen):
+        """Un blocage X-Gate: challenge sur /api/meta doit lever une RuntimeError explicite."""
+        import urllib.error
+        from sources import songsterr
+
+        err = urllib.error.HTTPError(
+            url="https://www.songsterr.com/api/meta/999999",
+            code=429,
+            msg="Too Many Requests",
+            hdrs={"X-Gate": "challenge"},
+            fp=io.BytesIO(b""),
+        )
+        mock_urlopen.side_effect = err
+
+        with self.assertRaises(RuntimeError) as ctx:
+            songsterr.get_song_gp_source(999999)
+
+        self.assertIn("anti-bot", str(ctx.exception))
+
+
+class TestMyGuitarProBackblaze(unittest.TestCase):
+    """Tests unitaires du connecteur myguitarpro avec bouchon S3 Backblaze B2."""
+
+    def setUp(self):
+        from sources import myguitarpro
+        self.myguitarpro = myguitarpro
+        self._orig_mongo = myguitarpro._mongo_collection
+        self._orig_s3 = myguitarpro._s3_client
+        self._orig_bucket = myguitarpro._bucket_name
+
+        self.mock_mongo = MagicMock()
+        self.mock_s3 = MagicMock()
+        myguitarpro.init(self.mock_mongo, self.mock_s3, "test-b2-bucket")
+
+    def tearDown(self):
+        self.myguitarpro.init(self._orig_mongo, self._orig_s3, self._orig_bucket)
+
+    def test_extract_b2_region(self):
+        """Extrait correctement la région depuis les endpoints path-style et virtual-hosted."""
+        self.assertEqual(
+            self.myguitarpro._extract_b2_region("https://s3.eu-central-003.backblazeb2.com"),
+            "eu-central-003",
+        )
+        self.assertEqual(
+            self.myguitarpro._extract_b2_region("https://bucket.s3.us-west-004.backblazeb2.com"),
+            "us-west-004",
+        )
+        self.assertIsNone(self.myguitarpro._extract_b2_region("https://custom.storage.example"))
+
+    def test_get_song_gp_source_presigned_url(self):
+        """Génère une URL présignée Backblaze B2 via generate_presigned_url."""
+        self.mock_mongo.find_one.return_value = {
+            "storage_path": "queen_bohemian.gp5",
+            "metadata": {"artist": "Queen", "title": "Bohemian Rhapsody", "tracks": []},
+        }
+        self.mock_s3.generate_presigned_url.return_value = (
+            "https://s3.eu-central-003.backblazeb2.com/test-b2-bucket/queen_bohemian.gp5?X-Amz-Signature=abc"
+        )
+
+        details = self.myguitarpro.get_song_gp_source("queen_bohemian.gp5")
+        self.assertEqual(details["song_id"], "queen_bohemian.gp5")
+        self.assertIn("backblazeb2.com", details["source_url"])
+        self.mock_s3.generate_presigned_url.assert_called_once_with(
+            ClientMethod="get_object",
+            Params={"Bucket": "test-b2-bucket", "Key": "queen_bohemian.gp5"},
+            ExpiresIn=300,
+        )
+
+    def test_get_file_bytes_direct_and_close(self):
+        """Lit les octets via get_object et ferme proprement le flux Body."""
+        self.mock_mongo.find_one.return_value = {
+            "storage_path": "song.gp5",
+            "filename": "Mon Morceau.gp5",
+        }
+        mock_body = MagicMock()
+        mock_body.read.return_value = b"GP5_BYTES"
+        self.mock_s3.get_object.return_value = {"Body": mock_body}
+
+        content, filename = self.myguitarpro.get_file_bytes("song.gp5")
+        self.assertEqual(content, b"GP5_BYTES")
+        self.assertEqual(filename, "Mon Morceau.gp5")
+        mock_body.close.assert_called_once()
+
+    def test_get_file_bytes_fallback_unquoted(self):
+        """En cas d'échec direct, retente avec la clé URL-décodée."""
+        self.mock_mongo.find_one.return_value = {
+            "storage_path": "AC%20DC.gp4",
+            "filename": "AC DC.gp4",
+        }
+        mock_body = MagicMock()
+        mock_body.read.return_value = b"GP4_BYTES"
+        self.mock_s3.get_object.side_effect = [RuntimeError("NotFound"), {"Body": mock_body}]
+
+        content, filename = self.myguitarpro.get_file_bytes("AC%20DC.gp4")
+        self.assertEqual(content, b"GP4_BYTES")
+        self.assertEqual(filename, "AC DC.gp4")
+        self.assertEqual(self.mock_s3.get_object.call_count, 2)
+
+    @patch("urllib.request.urlopen")
+    def test_get_file_bytes_fallback_presigned(self, mock_urlopen):
+        """En cas d'échec de get_object, bascule sur l'URL présignée."""
+        self.mock_mongo.find_one.return_value = {
+            "storage_path": "fallback.gp3",
+            "filename": "fallback.gp3",
+        }
+        self.mock_s3.get_object.side_effect = RuntimeError("Forbidden")
+        self.mock_s3.generate_presigned_url.return_value = (
+            "https://s3.eu-central-003.backblazeb2.com/test-b2-bucket/fallback.gp3?sig=1"
+        )
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = b"PRESIGNED_BYTES"
+        mock_resp.__enter__.return_value = mock_resp
+        mock_urlopen.return_value = mock_resp
+
+        content, filename = self.myguitarpro.get_file_bytes("fallback.gp3")
+        self.assertEqual(content, b"PRESIGNED_BYTES")
+        self.assertEqual(filename, "fallback.gp3")
+
+    def test_ssrf_allows_b2_virtual_hosted_and_custom_endpoint(self):
+        """Autorise les sous-domaines *.backblazeb2.com et le host défini dans S3_URL."""
+        self.assertTrue(
+            app._validate_ssrf_url("https://my-bucket.s3.us-west-004.backblazeb2.com/track.gp5")
+        )
+        self.assertFalse(
+            app._validate_ssrf_url("https://example.supabase.co/storage/v1/object/sign/a/b.gp5")
+        )
+        with patch.object(app, "S3_URL", "https://cdn-b2.mon-domaine.fr"):
+            self.assertTrue(app._validate_ssrf_url("https://cdn-b2.mon-domaine.fr/bucket/track.gp5"))
 
 
 if __name__ == "__main__":

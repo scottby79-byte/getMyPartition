@@ -1,39 +1,55 @@
 import os
 import re
+import sys
 import unicodedata
 import hashlib
 from pathlib import Path
 import guitarpro
-from supabase import create_client
 from pymongo import MongoClient
 from dotenv import load_dotenv
 
 # Résolution de la racine du projet (un niveau au-dessus du dossier tools/)
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from sources.myguitarpro import create_b2_client
+
 load_dotenv(_PROJECT_ROOT / ".env")
 if not os.getenv("MONGO_URI") and (_PROJECT_ROOT / "production.env").exists():
     load_dotenv(_PROJECT_ROOT / "production.env")
 
 # --- CONFIGURATION ---
-SUPABASE_URL  = os.getenv("SUPABASE_URL")
-SUPABASE_KEY  = os.getenv("SUPABASE_KEY")
-BUCKET_NAME   = os.getenv("SUPABASE_BUCKET")
-MONGO_URI     = os.getenv("MONGO_URI")
-DB_NAME       = os.getenv("MONGO_DBNAME", "GetMyPartition")
+S3_URL          = os.getenv("S3_URL")
+S3_KEY_ID       = os.getenv("S3_KEY_ID")
+S3_KEY          = os.getenv("S3_KEY")
+S3_REGION       = os.getenv("S3_REGION")
+BUCKET_NAME     = os.getenv("S3_BUCKET")
+MONGO_URI       = os.getenv("MONGO_URI")
+DB_NAME         = os.getenv("MONGO_DBNAME", "GetMyPartition")
 COLLECTION_NAME = os.getenv("MONGO_COLLECTION_GPTAB_NAME", "GuitarProTab")
 
 # Chemin vers le dossier racine contenant vos sous-dossiers et fichiers .gp*
 LOCAL_ROOT_DIR = Path("/media/florent/Data/Florent_data/Mes Medias/Guitar_Pro/guitare-et-couleurs.com")
 
 # Initialisation des clients
-supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+if not all([S3_URL, S3_KEY_ID, S3_KEY, BUCKET_NAME]):
+    raise RuntimeError(
+        "Variables S3 manquantes : S3_URL, S3_KEY_ID, S3_KEY, S3_BUCKET"
+    )
+b2_client = create_b2_client(
+    endpoint_url=S3_URL,
+    key_id=S3_KEY_ID,
+    application_key=S3_KEY,
+    region_name=S3_REGION,
+)
 mongo_client = MongoClient(MONGO_URI)
 db = mongo_client[DB_NAME]
 collection = db[COLLECTION_NAME]
 
 def sanitize_storage_path(filename: str) -> str:
     """
-    Convertit un nom de fichier en clé de stockage Supabase/S3 compatible ASCII.
+    Convertit un nom de fichier en clé de stockage Backblaze B2/S3 compatible ASCII.
     Conserve l'extension et neutralise les accents et caractères interdits dans les URL.
     """
     clean_name = filename.replace('/', '_').replace('\\', '_')
@@ -157,7 +173,7 @@ def process_and_upload():
         except Exception as e:
             print(f"  ❌ ERREUR DE PARSING BINAIRE : {e}")
 
-        # 3. Génération d'un storage_path compatible ASCII pour Supabase / S3
+        # 3. Génération d'un storage_path compatible ASCII pour Backblaze B2 / S3
         storage_path = sanitize_storage_path(filename)
 
         # Résolution des collisions de nom si deux fichiers différents ont le même nom ASCII
@@ -194,11 +210,12 @@ def process_and_upload():
             with open(file_path, "rb") as f:
                 file_bytes = f.read()
 
-            # 6. Dépôt à la racine du bucket Supabase privé (clé ASCII sécurisée)
-            supabase.storage.from_(BUCKET_NAME).upload(
-                path=storage_path,
-                file=file_bytes,
-                file_options={"upsert": "true"}
+            # 6. Dépôt à la racine du bucket Backblaze B2 privé (clé ASCII sécurisée)
+            b2_client.put_object(
+                Bucket=BUCKET_NAME,
+                Key=storage_path,
+                Body=file_bytes,
+                ContentType="application/octet-stream",
             )
 
             # 7. Enregistrement dans MongoDB Atlas avec nom original (accents, apostrophes)

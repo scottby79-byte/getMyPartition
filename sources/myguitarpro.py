@@ -4,9 +4,10 @@ Source : bibliothèque personnelle Guitar Pro.
 Expose la même interface que songsterr.py pour être utilisée
 de manière interchangeable par l'orchestrateur dans app.py.
 
-Dépendances : pymongo, supabase (injectées depuis app.py via init())
+Dépendances : pymongo, boto3 (injectées depuis app.py via init())
 """
 
+import contextlib
 import re
 import urllib.request
 import urllib.parse
@@ -16,28 +17,84 @@ from pathlib import Path
 # Configuration – remplie à l'initialisation par app.py
 # ---------------------------------------------------------------------------
 _mongo_collection = None
-_supabase_client  = None
+_s3_client        = None
 _bucket_name      = None
 
-SOURCE_ID   = "mygppro"          # identifiant unique de la source
+SOURCE_ID    = "mygppro"         # identifiant unique de la source
 SOURCE_LABEL = "Ma bibliothèque" # libellé affiché dans l'interface
 
 
-def init(mongo_collection, supabase_client, bucket_name: str):
+def _extract_b2_region(endpoint_url: str) -> str | None:
+    """Extrait la région Backblaze B2 depuis une URL S3 (ex: s3.eu-central-003.backblazeb2.com)."""
+    hostname = (urllib.parse.urlparse(endpoint_url).hostname or "").lower()
+    match = re.match(r"^(?:.+\.)?s3\.([a-z0-9-]+)\.backblazeb2\.com$", hostname)
+    return match.group(1) if match else None
+
+
+def create_b2_client(
+    endpoint_url: str,
+    key_id: str,
+    application_key: str,
+    region_name: str | None = None,
+):
+    """
+    Crée un client boto3 S3 configuré pour Backblaze B2.
+    Gère la signature SigV4 et la compatibilité des checksums boto3 >= 1.36.
+    """
+    import boto3
+    from botocore.config import Config
+
+    resolved_region = region_name or _extract_b2_region(endpoint_url)
+    config_kwargs = {
+        "signature_version": "s3v4",
+        "connect_timeout": 10,
+        "read_timeout": 30,
+    }
+    try:
+        config = Config(
+            **config_kwargs,
+            request_checksum_calculation="when_required",
+            response_checksum_validation="when_required",
+        )
+    except TypeError:
+        config = Config(**config_kwargs)
+
+    client_kwargs = {
+        "endpoint_url": endpoint_url,
+        "aws_access_key_id": key_id,
+        "aws_secret_access_key": application_key,
+        "config": config,
+    }
+    if resolved_region:
+        client_kwargs["region_name"] = resolved_region
+
+    client = boto3.client("s3", **client_kwargs)
+
+    # Backblaze B2 coupe parfois la connexion TLS sur l'en-tête Expect: 100-continue lors des uploads
+    def _strip_expect_header(request, **kwargs):
+        request.headers.pop("Expect", None)
+
+    client.meta.events.register("before-send.s3.PutObject", _strip_expect_header)
+    client.meta.events.register("before-send.s3.UploadPart", _strip_expect_header)
+
+    return client
+
+
+def init(mongo_collection, s3_client, bucket_name: str):
     """
     Initialise la source avec les clients déjà instanciés dans app.py.
     À appeler une seule fois au démarrage.
     """
-    global _mongo_collection, _supabase_client, _bucket_name
+    global _mongo_collection, _s3_client, _bucket_name
     _mongo_collection = mongo_collection
-    _supabase_client  = supabase_client
+    _s3_client        = s3_client
     _bucket_name      = bucket_name
 
 
 def is_available() -> bool:
     """Retourne True si la source est correctement configurée."""
     return all([_mongo_collection is not None,
-                _supabase_client  is not None,
+                _s3_client        is not None,
                 _bucket_name])
 
 
@@ -172,11 +229,11 @@ def search_songs(query: str) -> list[dict]:
 
 def get_song_gp_source(song_id: str) -> dict:
     """
-    Récupère l'URL signée Supabase du fichier Guitar Pro correspondant
+    Récupère l'URL présignée Backblaze B2 (S3) du fichier Guitar Pro correspondant
     au storage_path ou filename (song_id).
     """
     if not is_available():
-        raise RuntimeError("La source Ma bibliothèque n'est pas disponible (MongoDB/Supabase non configuré).")
+        raise RuntimeError("La source Ma bibliothèque n'est pas disponible (MongoDB/Backblaze B2 non configuré).")
 
     doc = _find_song_doc(song_id)
     if not doc:
@@ -185,14 +242,14 @@ def get_song_gp_source(song_id: str) -> dict:
     storage_path = doc.get("storage_path") or song_id
     meta = doc.get("metadata", {})
 
-    # Génération d'une URL signée temporaire (5 minutes)
-    signed = _supabase_client.storage.from_(_bucket_name).create_signed_url(
-        path=storage_path,
-        expires_in=300
+    # Génération d'une URL présignée temporaire (5 minutes)
+    signed_url = _s3_client.generate_presigned_url(
+        ClientMethod="get_object",
+        Params={"Bucket": _bucket_name, "Key": storage_path},
+        ExpiresIn=300,
     )
-    signed_url = signed.get("signedURL") or signed.get("signedUrl", "")
     if not signed_url:
-        raise RuntimeError(f"Impossible de générer l'URL signée pour : {storage_path!r}")
+        raise RuntimeError(f"Impossible de générer l'URL présignée pour : {storage_path!r}")
 
     return {
         "song_id":    storage_path,
@@ -206,7 +263,7 @@ def get_song_gp_source(song_id: str) -> dict:
 
 def download_gp_file(source_url: str, output_path: Path) -> Path:
     """
-    Télécharge le fichier Guitar Pro depuis l'URL signée Supabase
+    Télécharge le fichier Guitar Pro depuis l'URL présignée Backblaze B2
     et le sauvegarde sur disque.
     """
     req = urllib.request.Request(source_url, headers={"User-Agent": "GetMyPartition/1.0"})
@@ -220,12 +277,19 @@ def download_gp_file(source_url: str, output_path: Path) -> Path:
     return output_path
 
 
+def _read_object_bytes(key: str) -> bytes:
+    """Lit les octets d'un objet Backblaze B2 (S3) en fermant proprement le flux."""
+    response = _s3_client.get_object(Bucket=_bucket_name, Key=key)
+    with contextlib.closing(response["Body"]) as body:
+        return body.read()
+
+
 def get_file_bytes(song_id: str) -> tuple[bytes, str]:
     """
-    Télécharge et retourne les octets du fichier Guitar Pro depuis Supabase ainsi que son nom de fichier.
+    Télécharge et retourne les octets du fichier Guitar Pro depuis Backblaze B2 ainsi que son nom de fichier.
     """
     if not is_available():
-        raise RuntimeError("La source Ma bibliothèque n'est pas disponible (MongoDB/Supabase non configuré).")
+        raise RuntimeError("La source Ma bibliothèque n'est pas disponible (MongoDB/Backblaze B2 non configuré).")
 
     doc = _find_song_doc(song_id)
     storage_path = doc.get("storage_path") if doc else song_id
@@ -243,21 +307,21 @@ def get_file_bytes(song_id: str) -> tuple[bytes, str]:
             if artist and title:
                 filename = f"{artist}_{title}{ext}"
 
-    # Récupération directe depuis Supabase Storage
+    # Récupération directe depuis Backblaze B2 Storage (API S3)
     try:
-        content = _supabase_client.storage.from_(_bucket_name).download(storage_path)
+        content = _read_object_bytes(storage_path)
         return content, filename
     except Exception:
         # Fallback 1 : essayer unquoted storage_path
         unquoted = urllib.parse.unquote(storage_path)
         if unquoted != storage_path:
             try:
-                content = _supabase_client.storage.from_(_bucket_name).download(unquoted)
+                content = _read_object_bytes(unquoted)
                 return content, filename
             except Exception:
                 pass
 
-        # Fallback 2 : via URL signée si le download direct échoue
+        # Fallback 2 : via URL présignée si le download direct échoue
         signed_info = get_song_gp_source(storage_path)
         req = urllib.request.Request(signed_info["source_url"], headers={"User-Agent": "GetMyPartition/1.0"})
         with urllib.request.urlopen(req, timeout=30) as resp:
