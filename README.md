@@ -9,7 +9,7 @@ Conçue pour les musiciens et groupes en répétition ou sur scène, elle agrèg
 ## ✨ Fonctionnalités Principales
 
 ### 🔍 Recherche multi-sources intelligente
-* **Agrégation en parallèle** : Interrogation simultanée de plusieurs fournisseurs (Songsterr, bibliothèque privée MongoDB/Supabase, etc.).
+* **Agrégation en parallèle** : Interrogation simultanée de plusieurs fournisseurs (Songsterr, bibliothèque privée MongoDB/Backblaze B2, etc.).
 * **Tolérance aux accents et apostrophes** : Recherche insensible aux accents (`celine` $\leftrightarrow$ `Céline`), apostrophes droites `'` ou typographiques `'`, tirets et espaces.
 * **Filtrage strict Songsterr** : Détection et élimination préalable des tablatures sans fichier binaire Guitar Pro.
 * **Historique et suggestions** : Mémorisation asynchrone des recherches fréquentes dans MongoDB (`LastSearch`) et tags de suggestion cliquables.
@@ -62,12 +62,12 @@ L'application repose sur une architecture modulaire où chaque source implément
    │  (Catalogue Web)    │ │  (Bibliothèque Priv)│ │  (Catalogue GP) │
    └──────────▲──────────┘ └────────▲────────────┘ └──────▲──────────┘
               │                     │                     │
-     Songsterr REST API    MongoDB Atlas + Supab      GProTab.net
-    Validation Revisions        Storage (S3)          HTML + Binaires
+     Songsterr REST API  MongoDB Atlas + Backblaze    GProTab.net
+    Validation Revisions     B2 Storage (S3)          HTML + Binaires
 ```
 
 1. **`sources/songsterr.py`** : Recherche sur Songsterr avec validation de révision. Si la dernière version n'a pas de fichier binaire, le script explore l'historique pour récupérer la dernière révision Guitar Pro valide. Un cache mémoire thread-safe assure l'ouverture instantanée des partitions validées.
-2. **`sources/myguitarpro.py`** : Recherche plein texte avec regex floue sur MongoDB Atlas (métadonnées, pistes, artistes, titres, noms de fichiers) et téléchargement des binaires depuis le bucket privé Supabase Storage via URLs signées temporaires.
+2. **`sources/myguitarpro.py`** : Recherche plein texte avec regex floue sur MongoDB Atlas (métadonnées, pistes, artistes, titres, noms de fichiers) et téléchargement des binaires depuis le bucket privé Backblaze B2 (API compatible S3 via `boto3`) avec URLs présignées temporaires.
 3. **`sources/gprotab.py`** : Recherche multi-critères (compositions et artistes) sur le catalogue communautaire GProTab.net (> 70 000 tablatures `.gp`, `.gp3`, `.gp4`, `.gp5`, `.gpx`), extraction automatique des pistes avec `pyguitarpro` et téléchargement direct.
 
 ---
@@ -76,7 +76,7 @@ L'application repose sur une architecture modulaire où chaque source implément
 
 ### Prérequis
 * Python 3.11 ou 3.12
-* Accès internet pour les dépendances et les services cloud (MongoDB Atlas / Supabase)
+* Accès internet pour les dépendances et les services cloud (MongoDB Atlas / Backblaze B2)
 
 ### 1. Cloner le projet et configurer l'environnement virtuel
 ```bash
@@ -99,10 +99,13 @@ PORT=8080
 # Keep-Alive (secondes entre chaque ping de réveil cloud)
 KEEP_ALIVE_CHECK=600
 
-# Supabase Storage (Privé)
-SUPABASE_URL=https://votre-projet.supabase.co
-SUPABASE_KEY=votre_cle_api_service_role
-SUPABASE_BUCKET=GetMyPartitionStorage
+# Stockage compatible S3 (Backblaze B2, privé)
+S3_URL=https://s3.eu-central-003.backblazeb2.com
+S3_KEY_ID=votre_key_id
+S3_KEY=votre_application_key
+S3_BUCKET=GetMyPartitionStorage
+# Optionnel : extrait automatiquement depuis S3_URL si omis
+# S3_REGION=eu-central-003
 
 # MongoDB Atlas
 MONGO_URI=mongodb+srv://utilisateur:motdepasse@cluster.mongodb.net/?appName=votre-app
@@ -120,7 +123,7 @@ python3 app.py
 L'application est disponible sur : **[http://localhost:8080](http://localhost:8080)**
 
 ### 4. Lancer les tests unitaires (Non-régression & Bouchons API)
-Une suite de 24 tests unitaires couvre l'intégralité des endpoints avec des bouchons pour Songsterr, MongoDB et Supabase :
+Une suite de tests unitaires couvre l'intégralité des endpoints et le connecteur Backblaze B2 avec des bouchons pour Songsterr, MongoDB et Backblaze B2 (S3) :
 ```bash
 python3 -m unittest discover -s tests -v
 ```
@@ -151,14 +154,14 @@ python3 -m unittest discover -s tests -v
 Les scripts d'administration sont regroupés dans le dossier `tools/` et s'exécutent **depuis la racine du projet** (le `.env` est résolu automatiquement). Ils ne sont **pas** inclus dans l'image Docker de production.
 
 ### Ingestion massive locale vers le Cloud : `tools/_import_gptab.py`
-Scanne récursivement un répertoire local contenant des partitions (`.gp`, `.gp3`, `.gp4`, `.gp5`, `.gpx`), analyse les pistes avec `pyguitarpro` (support multi-encodage CP1252 / UTF-8 / Latin-1), normalise les clés ASCII pour Supabase Storage (normalisation NFKD), et synchronise les métadonnées sur MongoDB Atlas avec gestion anti-doublon.
+Scanne récursivement un répertoire local contenant des partitions (`.gp`, `.gp3`, `.gp4`, `.gp5`, `.gpx`), analyse les pistes avec `pyguitarpro` (support multi-encodage CP1252 / UTF-8 / Latin-1), normalise les clés ASCII pour Backblaze B2 (normalisation NFKD), et synchronise les métadonnées sur MongoDB Atlas avec gestion anti-doublon.
 
 ```bash
 python3 tools/_import_gptab.py
 ```
 
 ### Migration et indexation des pistes : `tools/_tag_gptab.py`
-Parcourt tous les documents déjà stockés dans MongoDB, télécharge le fichier depuis Supabase, extrait l'intégralité des pistes instrumentales et met à jour le tableau `metadata.tracks`.
+Parcourt tous les documents déjà stockés dans MongoDB, télécharge le fichier depuis Backblaze B2, extrait l'intégralité des pistes instrumentales et met à jour le tableau `metadata.tracks`.
 
 ```bash
 python3 tools/_tag_gptab.py
@@ -182,9 +185,11 @@ Le projet est livré avec un [Dockerfile](Dockerfile) sécurisé basé sur **Pyt
 2. Sur **[Render Dashboard](https://dashboard.render.com/)**, créez un **New Web Service** connecté à votre dépôt.
 3. Render détecte automatiquement l'environnement `Docker`.
 4. Dans l'onglet **Environment**, ajoutez vos variables sécurisées :
-   * `SUPABASE_URL`
-   * `SUPABASE_KEY`
-   * `SUPABASE_BUCKET`
+   * `S3_URL`
+   * `S3_KEY_ID`
+   * `S3_KEY`
+   * `S3_BUCKET`
+   * `S3_REGION` (optionnel)
    * `MONGO_URI`
    * `MONGO_DBNAME`
    * `MONGO_COLLECTION_GPTAB_NAME`
@@ -194,7 +199,7 @@ Le projet est livré avec un [Dockerfile](Dockerfile) sécurisé basé sur **Pyt
 
 ### Prévention de la mise en veille sur plan gratuit (Keep-Alive)
 Sur les offres gratuites (type Render Free), le conteneur s'endort après 15 minutes d'inactivité. Deux mécanismes conjoints sont en place :
-1. **Thread interne `background_keep_alive`** : Ping périodique de MongoDB et Supabase pour maintenir les pools de connexion chauds.
+1. **Thread interne `background_keep_alive`** : Ping périodique de MongoDB et Backblaze B2 pour maintenir les pools de connexion chauds.
 2. **Ping externe gratuit** : Configurez une requête HTTP `GET` toutes les 10 minutes sur `https://votre-app.onrender.com/api/healthcheck` via **[cron-job.org](https://cron-job.org/)**.
 
 ---
@@ -207,7 +212,7 @@ getMyPartition/
 ├── sources/                  # Package Python — connecteurs de sources de partitions
 │   ├── __init__.py           # Documentation de l'interface commune
 │   ├── songsterr.py          # Connecteur Songsterr (recherche, validation, cache)
-│   ├── myguitarpro.py        # Connecteur bibliothèque (MongoDB Atlas + Supabase)
+│   ├── myguitarpro.py        # Connecteur bibliothèque (MongoDB Atlas + Backblaze B2)
 │   └── gprotab.py            # Connecteur GProTab.net (catalogue communautaire)
 ├── images/                   # Icônes PWA
 │   ├── icon-192.png          # Icône PWA 192x192
@@ -215,7 +220,7 @@ getMyPartition/
 │   ├── ico_192x192.xcf       # Source GIMP 192x192
 │   └── ico_512x512.xcf       # Source GIMP 512x512
 ├── tools/                    # Scripts d'administration (non déployés en production)
-│   ├── _import_gptab.py      # Ingestion massive locale -> Supabase + MongoDB
+│   ├── _import_gptab.py      # Ingestion massive locale -> Backblaze B2 + MongoDB
 │   ├── _tag_gptab.py         # Rétro-tagging des pistes audio
 │   └── _testConn.py          # Test de connexion MongoDB
 ├── tests/                    # Tests unitaires & bouchons API (mocking)

@@ -11,6 +11,7 @@ import json
 import gzip
 import re
 import threading
+import urllib.error
 import urllib.request
 import urllib.parse
 from pathlib import Path
@@ -90,7 +91,7 @@ def _part_url(image: str, song_id: int, revision_id: int, part_id: int, attempt:
         host = LEGACY_HOSTS[attempt % len(LEGACY_HOSTS)]
         return f"https://{host}.cloudfront.net/part/{revision_id}/{part_id}"
     return f"https://{host}.cloudfront.net/{song_id}/{revision_id}/{image}/{part_id}.json"
-
+    
 
 def _fetch_part(song_id: int, revision_id: int, image: str, part_id: int) -> dict | None:
     """Télécharge et décompresse le JSON d'une piste, en testant plusieurs CDN en cas d'erreur."""
@@ -114,6 +115,38 @@ def _fetch_part(song_id: int, revision_id: int, image: str, part_id: int) -> dic
     return None
 
 
+def _fetch_json(url: str, timeout: int = 10):
+    """Exécute une requête GET JSON vers Songsterr et lève une erreur explicite en cas de blocage."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Referer": SONGSTERR_REFERER,
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raw_body = ""
+        try:
+            raw_body = e.read().decode("utf-8", errors="replace")
+            err_json = json.loads(raw_body)
+        except Exception:
+            err_json = {}
+
+        if isinstance(err_json, dict) and err_json.get("error") == "challenge_required":
+            raise RuntimeError(
+                f"Accès Songsterr bloqué par un challenge anti-bot (HTTP {e.code}: challenge_required)"
+            ) from e
+        if e.headers and e.headers.get("X-Gate") == "challenge":
+            raise RuntimeError(
+                f"Accès Songsterr bloqué par un challenge anti-bot (HTTP {e.code})"
+            ) from e
+        raise RuntimeError(f"Erreur HTTP Songsterr ({e.code}) : {e.reason}") from e
+
+
 def search_songs(query: str) -> list:
     """
     Recherche instantanée des morceaux sur Songsterr par mot-clé (artiste et/ou titre).
@@ -121,17 +154,8 @@ def search_songs(query: str) -> list:
     """
     encoded_query = urllib.parse.quote(query.strip())
     url = f"https://www.songsterr.com/api/songs?pattern={encoded_query}"
-    
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": USER_AGENT, "Referer": SONGSTERR_REFERER}
-    )
-    
-    try:
-        with urllib.request.urlopen(req, timeout=10) as response:
-            data = json.loads(response.read().decode("utf-8"))
-    except Exception:
-        return []
+
+    data = _fetch_json(url, timeout=10)
 
     if not isinstance(data, list):
         return []
@@ -163,12 +187,7 @@ def get_song_gp_source(song_id: int | str) -> dict:
         return cached
 
     meta_url = f"https://www.songsterr.com/api/meta/{numeric_id}"
-    req_meta = urllib.request.Request(
-        meta_url,
-        headers={"User-Agent": USER_AGENT, "Referer": SONGSTERR_REFERER}
-    )
-    with urllib.request.urlopen(req_meta, timeout=10) as response:
-        meta_data = json.loads(response.read().decode("utf-8"))
+    meta_data = _fetch_json(meta_url, timeout=10)
 
     res = {
         "song_id": numeric_id,
@@ -199,9 +218,7 @@ def get_file_bytes(song_id: int | str) -> tuple[bytes, str]:
             return _gp5_bytes_cache[numeric_id]
 
     meta_url = f"https://www.songsterr.com/api/meta/{numeric_id}"
-    req = urllib.request.Request(meta_url, headers={"User-Agent": USER_AGENT, "Referer": SONGSTERR_REFERER})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        meta = json.loads(resp.read().decode("utf-8"))
+    meta = _fetch_json(meta_url, timeout=10)
 
     revision_id = meta.get("revisionId")
     image = meta.get("image")

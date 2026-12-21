@@ -30,7 +30,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from flask import Flask, request, jsonify, send_file, send_from_directory
 from pymongo import MongoClient
-from supabase import create_client
 from dotenv import load_dotenv
 
 from sources import songsterr, myguitarpro, gprotab
@@ -65,30 +64,41 @@ app = Flask(__name__, static_folder=str(BASE_DIR), static_url_path="")
 
 # Initialisation sécurisée avec valeur par défaut si non renseigné
 KEEP_ALIVE_CHECK = int(os.getenv("KEEP_ALIVE_CHECK", "600"))
-SUPABASE_URL  = os.getenv("SUPABASE_URL")
-SUPABASE_KEY  = os.getenv("SUPABASE_KEY")
-BUCKET_NAME   = os.getenv("SUPABASE_BUCKET")
-MONGO_URI     = os.getenv("MONGO_URI")
-MONGO_DBNAME  = os.getenv("MONGO_DBNAME", "GetMyPartition")
+S3_URL           = os.getenv("S3_URL")
+S3_KEY_ID        = os.getenv("S3_KEY_ID")
+S3_KEY           = os.getenv("S3_KEY")
+S3_REGION        = os.getenv("S3_REGION")
+BUCKET_NAME      = os.getenv("S3_BUCKET")
+MONGO_URI        = os.getenv("MONGO_URI")
+MONGO_DBNAME     = os.getenv("MONGO_DBNAME", "GetMyPartition")
 MONGO_COLLECTION_GPTAB_NAME = os.getenv("MONGO_COLLECTION_GPTAB_NAME", "GuitarProTab")
 MONGO_COLLECTION_SEARCH = os.getenv("MONGO_COLLECTION_SEARCH_NAME", "LastSearch")
 
+b2_client = None
 try:
-    supabase_client = create_client(SUPABASE_URL, SUPABASE_KEY) if SUPABASE_URL else None
+    if S3_URL and S3_KEY_ID and S3_KEY:
+        b2_client = myguitarpro.create_b2_client(
+            endpoint_url=S3_URL,
+            key_id=S3_KEY_ID,
+            application_key=S3_KEY,
+            region_name=S3_REGION,
+        )
+except Exception as e:
+    print(f"❌ Erreur lors de l'initialisation du client Backblaze B2 : {e}")
+    b2_client = None
 
+mongo_client            = None
+mongo_db                = None
+mongo_collection        = None
+mongo_search_collection = None
+try:
     if MONGO_URI:
         mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
         mongo_db = mongo_client[MONGO_DBNAME]
         mongo_collection = mongo_db[MONGO_COLLECTION_GPTAB_NAME]
         mongo_search_collection = mongo_db[MONGO_COLLECTION_SEARCH]
-    else:
-        mongo_client = None
-        mongo_db = None
-        mongo_collection = None
-        mongo_search_collection = None
 except Exception as e:
-    print(f"❌ Erreur lors de l'initialisation des clients cloud : {e}")
-    supabase_client         = None
+    print(f"❌ Erreur lors de l'initialisation du client MongoDB : {e}")
     mongo_client            = None
     mongo_db                = None
     mongo_collection        = None
@@ -97,7 +107,7 @@ except Exception as e:
 # Injection des dépendances dans la source myguitarpro
 myguitarpro.init(
     mongo_collection=mongo_collection,
-    supabase_client=supabase_client,
+    s3_client=b2_client,
     bucket_name=BUCKET_NAME,
 )
 
@@ -107,22 +117,22 @@ myguitarpro.init(
 # ---------------------------------------------------------------------------
 SOURCES: list = [
     songsterr,   # 1. Songsterr (source externe)
-    myguitarpro, # 2. Bibliothèque personnelle (MongoDB + Supabase)
+    myguitarpro, # 2. Bibliothèque personnelle (MongoDB + Backblaze B2)
     gprotab,     # 3. GProTab (catalogue communautaire)
 ]
 
 
 # ---------------------------------------------------------------------------
-# Keep-alive : ping MongoDB & Supabase toutes les N secondes (KEEP_ALIVE_CHECK)
+# Keep-alive : ping MongoDB & Backblaze B2 toutes les N secondes (KEEP_ALIVE_CHECK)
 # ---------------------------------------------------------------------------
 def background_keep_alive():
     """
-    Tâche de fond qui ping MongoDB et Supabase périodiquement
+    Tâche de fond qui ping MongoDB et Backblaze B2 périodiquement
     avec un mécanisme de timeout pour éviter tout blocage.
     """
     while True:
         time.sleep(KEEP_ALIVE_CHECK)
-        print("🔄 [Keep-Alive] Ping interne vers MongoDB et Supabase...")
+        print("🔄 [Keep-Alive] Ping interne vers MongoDB et Backblaze B2...")
 
         if mongo_db is not None:
             try:
@@ -131,12 +141,13 @@ def background_keep_alive():
             except Exception as e:
                 print(f"   -> MongoDB Atlas Erreur (Timeout/Connexion) : {e}")
 
-        if supabase_client is not None and BUCKET_NAME:
+        if b2_client is not None and BUCKET_NAME:
             try:
-                res = supabase_client.storage.from_(BUCKET_NAME).list(options={"limit": 1})
-                print(f"   -> Supabase Storage : OK (éléments: {len(res) if isinstance(res, list) else 'OK'})")
+                res = b2_client.list_objects_v2(Bucket=BUCKET_NAME, MaxKeys=1)
+                key_count = res.get("KeyCount", len(res.get("Contents", []))) if isinstance(res, dict) else "OK"
+                print(f"   -> Backblaze B2 Storage : OK (éléments: {key_count})")
             except Exception as e:
-                print(f"   -> Supabase Storage Erreur (Exception levée) : {e}")
+                print(f"   -> Backblaze B2 Storage Erreur (Exception levée) : {e}")
 
 
 keep_alive_thread = threading.Thread(target=background_keep_alive, daemon=True)
@@ -200,7 +211,7 @@ def _validate_ssrf_url(url: str) -> bool:
     Bloque les accès à localhost, IP privées et domaines non autorisés.
     Autorise :
       - Songsterr (*.songsterr.com, gp.songsterr.com)
-      - Supabase Storage (*.supabase.co ou host SUPABASE_URL)
+      - Backblaze B2 Storage (*.backblazeb2.com ou host S3_URL)
     """
     try:
         parsed = urllib.parse.urlparse(url)
@@ -219,12 +230,12 @@ def _validate_ssrf_url(url: str) -> bool:
         # Autoriser gprotab.net et tous ses sous-domaines (*.gprotab.net)
         if host == "gprotab.net" or host.endswith(".gprotab.net"):
             return True
-        # Autoriser Supabase Storage (bibliothèque personnelle)
-        if host.endswith(".supabase.co"):
+        # Autoriser Backblaze B2 Storage (bibliothèque personnelle)
+        if host.endswith(".backblazeb2.com"):
             return True
-        if SUPABASE_URL:
-            s_host = (urllib.parse.urlparse(SUPABASE_URL).hostname or "").lower()
-            if s_host and host == s_host:
+        if S3_URL:
+            s3_host = (urllib.parse.urlparse(S3_URL).hostname or "").lower()
+            if s3_host and host == s3_host:
                 return True
         return host in _ALLOWED_GP_HOSTS
     except Exception:
@@ -555,7 +566,7 @@ def api_local_download():
 def api_tab_file():
     """
     Sert le contenu binaire d'une partition Guitar Pro (pour le lecteur alphaTab ou le téléchargement),
-    évitant tout problème de restriction CORS ou d'accès à un bucket privé Supabase.
+    évitant tout problème de restriction CORS ou d'accès à un bucket privé Backblaze B2.
     """
     is_download = request.args.get("download") == "1"
     source_id = request.args.get("source", "").strip()

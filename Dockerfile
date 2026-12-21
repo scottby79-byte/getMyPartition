@@ -9,7 +9,7 @@ ENV PYTHONUNBUFFERED=1 \
 # Répertoire de travail
 WORKDIR /app
 
-# Installation des certificats SSL racines (indispensable pour les handshakes SSL avec MongoDB Atlas et Supabase)
+# Installation des certificats SSL racines (indispensable pour les handshakes SSL avec MongoDB Atlas et Backblaze B2)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*

@@ -1,30 +1,46 @@
+import contextlib
 import os
-import re
+import sys
 import urllib.parse
 import urllib.request
 from pathlib import Path
 import guitarpro
 import tempfile
-from supabase import create_client
 from pymongo import MongoClient
 from dotenv import load_dotenv
 
 # Résolution de la racine du projet (un niveau au-dessus du dossier tools/)
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from sources.myguitarpro import create_b2_client
+
 load_dotenv(_PROJECT_ROOT / ".env")
 if not os.getenv("MONGO_URI") and (_PROJECT_ROOT / "production.env").exists():
     load_dotenv(_PROJECT_ROOT / "production.env")
 
 # --- CONFIGURATION ---
-SUPABASE_URL  = os.getenv("SUPABASE_URL")
-SUPABASE_KEY  = os.getenv("SUPABASE_KEY")
-BUCKET_NAME   = os.getenv("SUPABASE_BUCKET")
-MONGO_URI     = os.getenv("MONGO_URI")
-DB_NAME       = os.getenv("MONGO_DBNAME", "GetMyPartition")
+S3_URL          = os.getenv("S3_URL")
+S3_KEY_ID       = os.getenv("S3_KEY_ID")
+S3_KEY          = os.getenv("S3_KEY")
+S3_REGION       = os.getenv("S3_REGION")
+BUCKET_NAME     = os.getenv("S3_BUCKET")
+MONGO_URI       = os.getenv("MONGO_URI")
+DB_NAME         = os.getenv("MONGO_DBNAME", "GetMyPartition")
 COLLECTION_NAME = os.getenv("MONGO_COLLECTION_GPTAB_NAME", "GuitarProTab")
 
 # Initialisation des clients
-supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+if not all([S3_URL, S3_KEY_ID, S3_KEY, BUCKET_NAME]):
+    raise RuntimeError(
+        "Variables S3 manquantes : S3_URL, S3_KEY_ID, S3_KEY, S3_BUCKET"
+    )
+b2_client = create_b2_client(
+    endpoint_url=S3_URL,
+    key_id=S3_KEY_ID,
+    application_key=S3_KEY,
+    region_name=S3_REGION,
+)
 mongo_client = MongoClient(MONGO_URI)
 db = mongo_client[DB_NAME]
 collection = db[COLLECTION_NAME]
@@ -38,11 +54,17 @@ def safe_parse_guitarpro(file_path: str):
             continue
     return None
 
+def _read_object_bytes(key: str) -> bytes:
+    """Lit les octets d'un objet Backblaze B2 (S3) en fermant proprement le flux."""
+    response = b2_client.get_object(Bucket=BUCKET_NAME, Key=key)
+    with contextlib.closing(response["Body"]) as body:
+        return body.read()
+
 def download_file_bytes(storage_path: str) -> bytes:
-    """Télécharge les octets d'un fichier avec gestion des chemins encodés et fallback URL signée."""
+    """Télécharge les octets d'un fichier avec gestion des chemins encodés et fallback URL présignée."""
     # 1. Tentative directe
     try:
-        return supabase.storage.from_(BUCKET_NAME).download(storage_path)
+        return _read_object_bytes(storage_path)
     except Exception:
         pass
 
@@ -50,19 +72,22 @@ def download_file_bytes(storage_path: str) -> bytes:
     unquoted = urllib.parse.unquote(storage_path)
     if unquoted != storage_path:
         try:
-            return supabase.storage.from_(BUCKET_NAME).download(unquoted)
+            return _read_object_bytes(unquoted)
         except Exception:
             pass
 
-    # 3. Fallback via URL signée
-    signed = supabase.storage.from_(BUCKET_NAME).create_signed_url(storage_path, 120)
-    signed_url = signed.get("signedURL") or signed.get("signedUrl")
+    # 3. Fallback via URL présignée
+    signed_url = b2_client.generate_presigned_url(
+        ClientMethod="get_object",
+        Params={"Bucket": BUCKET_NAME, "Key": storage_path},
+        ExpiresIn=120,
+    )
     if signed_url:
         req = urllib.request.Request(signed_url, headers={"User-Agent": "GetMyPartition/1.0"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.read()
 
-    raise RuntimeError(f"Fichier introuvable sur Supabase pour {storage_path}")
+    raise RuntimeError(f"Fichier introuvable sur Backblaze B2 pour {storage_path}")
 
 def migrate_tracks():
     documents = collection.find({})
@@ -79,11 +104,11 @@ def migrate_tracks():
         print(f"Traitement de : {storage_path}...")
         
         try:
-            # 1. Télécharger le fichier binaire depuis le bucket privé Supabase
+            # 1. Télécharger le fichier binaire depuis le bucket privé Backblaze B2
             res = download_file_bytes(storage_path)
             
             if not res:
-                print(f"  -> Fichier vide sur Supabase pour {storage_path}")
+                print(f"  -> Fichier vide sur Backblaze B2 pour {storage_path}")
                 continue
                 
             # 2. Utiliser un fichier temporaire pour que guitarpro puisse le parser proprement
