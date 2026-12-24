@@ -1434,8 +1434,11 @@
                         <line x1="12" y1="16" x2="12.01" y2="16"></line>
                     </svg>
                     <div style="font-size: 1.15rem; font-weight: 600; color: #f87171;" id="playerErrorText">Impossible de charger cette partition</div>
-                    <p style="color: var(--text-muted); max-width: 480px;">Le fichier Guitar Pro est peut-être dans un format non supporté ou endommagé.</p>
-                    <button class="btn-external" onclick="closePlayer()">Fermer le lecteur</button>
+                    <p style="color: var(--text-muted); max-width: 520px;" id="playerErrorSubtext">Le fichier Guitar Pro est peut-être dans un format non supporté ou endommagé.</p>
+                    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:center;">
+                        <button class="btn-download" id="playerErrorDownloadBtn" onclick="downloadCurrentTab()">Télécharger le fichier</button>
+                        <button class="btn-external" onclick="closePlayer()">Fermer le lecteur</button>
+                    </div>
                 </div>
 
                 <!-- CONTENEUR SCROLLABLE ALPHATAB -->
@@ -1494,6 +1497,22 @@
         function encodeParam(str) {
             if (!str) return '';
             return encodeURIComponent(String(str)).replace(/'/g, '%27');
+        }
+
+        function extractTabExtension(nameOrId) {
+            if (!nameOrId) return '';
+            const clean = String(nameOrId).split('?')[0].trim().toLowerCase();
+            const match = clean.match(/\.(gp[345x]?|gp|gtp|ptb|midi?)$/);
+            return match ? `.${match[1]}` : '';
+        }
+
+        function getFormatBadge(extOrName) {
+            const ext = (extOrName || '').startsWith('.')
+                ? extOrName.toLowerCase()
+                : extractTabExtension(extOrName);
+            if (!ext) return 'TAB';
+            if (ext === '.midi') return 'MID';
+            return ext.slice(1).toUpperCase();
         }
 
         // EXÉCUTION DE LA RECHERCHE
@@ -1714,10 +1733,14 @@
                             Songsterr.com
                         </a>` : '';
 
+                    const songExt       = song.ext || (song.source === 'songsterr' ? '.gp5' : extractTabExtension(song.songId));
+                    const formatBadge   = songExt ? `<span class="file-badge">${escapeHtml(getFormatBadge(songExt))}</span>` : '';
+
                     const songIdEncoded = encodeParam(song.songId);
                     const sourceEncoded = encodeParam(song.source);
                     const titleEncoded  = encodeParam(song.title || '');
                     const artistEncoded = encodeParam(song.artist || '');
+                    const extEncoded    = encodeParam(songExt || '');
 
                     const safeTitle  = escapeHtml(song.title || 'Sans titre');
                     const safeArtist = escapeHtml(song.artist || 'Artiste inconnu');
@@ -1728,6 +1751,7 @@
                             <div class="song-title-row">
                                 <span class="song-title">${safeTitle}</span>
                                 <span class="song-artist">${safeArtist}</span>
+                                ${formatBadge}
                                 ${safeAlbum ? `<span class="song-album">${safeAlbum}</span>` : ''}
                             </div>
                             <div class="tracks-list">
@@ -1735,7 +1759,7 @@
                             </div>
                         </div>
                         <div class="song-actions">
-                            <button class="btn-preview" onclick="openPlayerFromUri('${songIdEncoded}', '${sourceEncoded}', '${titleEncoded}', '${artistEncoded}')" title="Écouter et afficher la tablature">
+                            <button class="btn-preview" onclick="openPlayerFromUri('${songIdEncoded}', '${sourceEncoded}', '${titleEncoded}', '${artistEncoded}', '${extEncoded}')" title="Écouter et afficher la tablature">
                                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                     <polygon points="5 3 19 12 5 21 5 3"></polygon>
                                 </svg>
@@ -1831,7 +1855,7 @@
                     return `
                     <tr>
                         <td class="file-name-cell">
-                            <span class="file-badge">${file.name.toLowerCase().endsWith('.gp5') ? 'GP5' : (file.name.toLowerCase().endsWith('.gp') ? 'GP' : 'TAB')}</span>
+                            <span class="file-badge">${escapeHtml(getFormatBadge(file.ext || file.name))}</span>
                             ${safeFileName}
                         </td>
                         <td>${formatBytes(file.size)}</td>
@@ -1884,12 +1908,15 @@
         let currentSongId = null;
         let currentSource = null;
         let currentSongTitle = 'partition';
+        let currentSongExt = '';
+        let currentPlayerFetchController = null;
 
         const playerModal        = document.getElementById('playerModal');
         const playerLoading      = document.getElementById('playerLoading');
         const playerLoadingText  = document.getElementById('playerLoadingText');
         const playerError        = document.getElementById('playerError');
         const playerErrorText    = document.getElementById('playerErrorText');
+        const playerErrorSubtext = document.getElementById('playerErrorSubtext');
         const playerPlayPauseBtn = document.getElementById('playerPlayPauseBtn');
         const playerStopBtn      = document.getElementById('playerStopBtn');
         const playerMetronomeBtn = document.getElementById('playerMetronomeBtn');
@@ -1916,27 +1943,29 @@
             return `${minutes}:${seconds < 10 ? '0' : ''}${seconds}`;
         }
 
-        function openPlayerFromUri(songIdEncoded, sourceEncoded, titleEncoded, artistEncoded) {
+        function openPlayerFromUri(songIdEncoded, sourceEncoded, titleEncoded, artistEncoded, extEncoded = '') {
             openPlayer(
                 decodeURIComponent(songIdEncoded),
                 decodeURIComponent(sourceEncoded),
                 decodeURIComponent(titleEncoded),
-                decodeURIComponent(artistEncoded)
+                decodeURIComponent(artistEncoded),
+                decodeURIComponent(extEncoded || '')
             );
         }
 
         function openLocalPlayer(filenameEncoded) {
             const filename = decodeURIComponent(filenameEncoded);
-            const cleanTitle = filename.replace(/\.(gp[345x]?|gp)$/i, '').replace(/_/g, ' ');
-            openPlayer(filename, 'local', cleanTitle, 'Fichier local');
+            const ext = extractTabExtension(filename);
+            const cleanTitle = filename.replace(/\.(gp[345x]?|gp|gtp|ptb|midi?)$/i, '').replace(/_/g, ' ');
+            openPlayer(filename, 'local', cleanTitle, 'Fichier local', ext);
         }
 
         function downloadCurrentTab() {
             if (!currentSongId || !currentSource) return;
 
             const downloadUrl = currentSource === 'local'
-                ? `/api/tab-file?source=local&file=${encodeURIComponent(currentSongId)}`
-                : `/api/tab-file?source=${encodeURIComponent(currentSource)}&id=${encodeURIComponent(currentSongId)}`;
+                ? `/api/tab-file?source=local&file=${encodeURIComponent(currentSongId)}&download=1`
+                : `/api/tab-file?source=${encodeURIComponent(currentSource)}&id=${encodeURIComponent(currentSongId)}&download=1`;
 
             // Détection iOS robuste (iPhone, iPad, iPod ET iPadOS récents sur Mac)
             const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || 
@@ -1949,11 +1978,29 @@
                 // Méthode classique pour PC / Android (Chrome, Firefox, Brave)
                 const a = document.createElement('a');
                 a.href = downloadUrl;
-                const safeTitle = currentSongTitle.replace(/[^a-z0-9]/gi, '_').toLowerCase();
-                a.download = `${safeTitle}.gp5`;
+                if (currentSongExt) {
+                    const safeTitle = currentSongTitle.replace(/[^a-z0-9]/gi, '_').toLowerCase() || 'partition';
+                    a.download = `${safeTitle}${currentSongExt}`;
+                }
                 document.body.appendChild(a);
                 a.click();
                 document.body.removeChild(a);
+            }
+        }
+
+        function showPlayerUnsupportedError(ext, detail = '') {
+            playerLoading.style.display = 'none';
+            playerError.classList.add('active');
+            const normExt = (ext || '').toLowerCase();
+            if (normExt === '.ptb') {
+                playerErrorText.textContent = "Aperçu indisponible pour le format PowerTab (.ptb)";
+                playerErrorSubtext.textContent = "Le lecteur web alphaTab lit nativement les formats .gp, .gp3, .gp4, .gp5 et .gpx. Vous pouvez télécharger ce fichier .ptb pour l'ouvrir dans TuxGuitar, Power Tab Editor ou Guitar Pro.";
+            } else if (normExt === '.gtp') {
+                playerErrorText.textContent = "Aperçu indisponible pour ce fichier Guitar Pro 1/2 (.gtp)";
+                playerErrorSubtext.textContent = "Les anciens fichiers .gtp (v1/v2) ne sont pas pris en charge par le lecteur web alphaTab (.gp3 à .gp8 uniquement). Vous pouvez télécharger le fichier pour l'ouvrir dans TuxGuitar ou Guitar Pro.";
+            } else {
+                playerErrorText.textContent = "Impossible de charger cette partition";
+                playerErrorSubtext.textContent = detail || "Le fichier est peut-être dans un format non supporté par alphaTab (.gp, .gp3, .gp4, .gp5, .gpx) ou endommagé.";
             }
         }
 
@@ -2055,11 +2102,18 @@
             }
         });
 
-        function openPlayer(songId, source, title, artist) {
+        async function openPlayer(songId, source, title, artist, ext = '') {
+            // Annuler tout chargement précédent encore en cours
+            if (currentPlayerFetchController) {
+                currentPlayerFetchController.abort();
+                currentPlayerFetchController = null;
+            }
+
             // Mémorisation pour le téléchargement
             currentSongId = songId;
             currentSource = source;
             currentSongTitle = title || 'partition';
+            currentSongExt = ext || extractTabExtension(songId);
 
             playerModal.classList.add('active');
             document.body.style.overflow = 'hidden';
@@ -2109,9 +2163,34 @@
                 ? `/api/tab-file?source=local&file=${encodeURIComponent(songId)}`
                 : `/api/tab-file?source=${encodeURIComponent(source)}&id=${encodeURIComponent(songId)}`;
 
+            const controller = new AbortController();
+            currentPlayerFetchController = controller;
+
             try {
+                const resp = await fetch(tabFileUrl, { signal: controller.signal });
+                if (!resp.ok) {
+                    let errMsg = `Erreur serveur (HTTP ${resp.status})`;
+                    try {
+                        const errJson = await resp.json();
+                        if (errJson && errJson.error) errMsg = errJson.error;
+                    } catch (_) {}
+                    throw new Error(errMsg);
+                }
+
+                const serverExt = (resp.headers.get('X-Tab-Ext') || '').toLowerCase();
+                if (serverExt) currentSongExt = serverExt;
+
+                if (resp.headers.get('X-AlphaTab-Supported') === '0') {
+                    showPlayerUnsupportedError(currentSongExt);
+                    return;
+                }
+
+                const buffer = await resp.arrayBuffer();
+                if (controller.signal.aborted || !playerModal.classList.contains('active')) {
+                    return;
+                }
+
                 const settings = {
-                    file: tabFileUrl,
                     core: {
                         engine: 'html5', // Rendu Canvas 2D accéléré (beaucoup plus fluide que SVG pour les animations)
                         enableLazyLoading: true,
@@ -2136,6 +2215,11 @@
 
                 const api = new alphaTab.AlphaTabApi(container, settings);
                 currentAlphaTabApi = api;
+
+                api.error.on((err) => {
+                    console.error('Erreur alphaTab:', err);
+                    showPlayerUnsupportedError(currentSongExt, err && err.message ? err.message : '');
+                });
 
                 // 1. Analyse de la partition réussie
                 api.scoreLoaded.on((score) => {
@@ -2212,15 +2296,24 @@
                     });
                 }
 
+                api.load(new Uint8Array(buffer));
+
             } catch (err) {
+                if (err && err.name === 'AbortError') return;
                 console.error('Erreur lancement alphaTab:', err);
-                playerLoading.style.display = 'none';
-                playerError.classList.add('active');
-                playerErrorText.textContent = "Erreur lors du chargement : " + err.message;
+                showPlayerUnsupportedError(currentSongExt, err ? err.message : '');
+            } finally {
+                if (currentPlayerFetchController === controller) {
+                    currentPlayerFetchController = null;
+                }
             }
         }
 
         function closePlayer() {
+            if (currentPlayerFetchController) {
+                currentPlayerFetchController.abort();
+                currentPlayerFetchController = null;
+            }
             playerModal.classList.remove('active');
             document.body.style.overflow = '';
 

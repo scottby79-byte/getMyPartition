@@ -630,5 +630,147 @@ class TestMyGuitarProBackblaze(unittest.TestCase):
             self.assertTrue(app._validate_ssrf_url("https://cdn-b2.mon-domaine.fr/bucket/track.gp5"))
 
 
+class TestAllExtensionsSupport(BaseTestCase):
+    """Vérifie la prise en charge de toutes les extensions (.gp, .gp3, .gp4, .gp5, .gpx, .gtp, .ptb)."""
+
+    ALL_EXTENSIONS = [".gp", ".gp3", ".gp4", ".gp5", ".gpx", ".gtp", ".ptb"]
+
+    def test_local_files_lists_all_supported_extensions(self):
+        """GET /api/local-files doit lister toutes les extensions supportées y compris .gtp et .ptb."""
+        for idx, ext in enumerate(self.ALL_EXTENSIONS):
+            (app.PARTITIONS_DIR / f"track_{idx}{ext}").write_bytes(b"DATA")
+        (app.PARTITIONS_DIR / "notes.txt").write_bytes(b"IGNORE")
+
+        response = self.client.get("/api/local-files")
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertTrue(data.get("success"))
+
+        names = {f["name"]: f["ext"] for f in data.get("files", [])}
+        for idx, ext in enumerate(self.ALL_EXTENSIONS):
+            expected_name = f"track_{idx}{ext}"
+            self.assertIn(expected_name, names)
+            self.assertEqual(names[expected_name], ext)
+        self.assertNotIn("notes.txt", names)
+
+    def test_local_download_all_extensions(self):
+        """GET /api/local-download sert correctement les fichiers .gtp et .ptb."""
+        for ext in (".gtp", ".ptb", ".gpx"):
+            fname = f"morceau{ext}"
+            payload = f"DATA_{ext}".encode("utf-8")
+            (app.PARTITIONS_DIR / fname).write_bytes(payload)
+
+            response = self.client.get(f"/api/local-download?file={fname}")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.data, payload)
+            self.assertIn(fname, response.headers.get("Content-Disposition", ""))
+
+    @patch("sources.myguitarpro.get_song_gp_source")
+    @patch("sources.myguitarpro.download_gp_file")
+    def test_download_preserves_all_extensions(self, mock_download, mock_get_source):
+        """POST /api/download préserve chacune des 7 extensions demandées."""
+        def fake_download(url, path):
+            Path(path).write_bytes(b"TAB_BYTES")
+            return Path(path)
+        mock_download.side_effect = fake_download
+
+        for ext in self.ALL_EXTENSIONS:
+            mock_get_source.return_value = {
+                "artist": "Test Artist",
+                "title": "Test Song",
+                "ext": ext,
+                "source_url": f"https://s3.eu-central-003.backblazeb2.com/bucket/song{ext}?sig=1",
+            }
+            response = self.client.post("/api/download", json={"id": f"song{ext}", "source": "mygppro"})
+            self.assertEqual(response.status_code, 200)
+            data = response.get_json()
+            self.assertTrue(data.get("success"))
+            self.assertTrue(data.get("filename", "").endswith(ext), f"Expected {ext} in {data}")
+            self.assertEqual(data.get("ext"), ext)
+
+    def test_tab_file_alphatab_compatibility_headers(self):
+        """GET /api/tab-file positionne X-Tab-Ext et X-AlphaTab-Supported selon le format réel."""
+        samples = [
+            ("song.gp", b"PK\x03\x04GP7DATA", ".gp", "1"),
+            ("song.gp3", b"\x18FICHIER GUITAR PRO v3.00", ".gp3", "1"),
+            ("song.gp4", b"\x18FICHIER GUITAR PRO v4.06", ".gp4", "1"),
+            ("song.gp5", b"\x18FICHIER GUITAR PRO v5.10", ".gp5", "1"),
+            ("song.gpx", b"BCFZGPXDATA", ".gpx", "1"),
+            ("legacy.gtp", b"\x19FICHIER GUITARE PRO v1.04", ".gtp", "0"),
+            ("legacy2.gtp", b"\x18FICHIER GUITAR PRO v2.20", ".gtp", "0"),
+            ("gp3_as_gtp.gtp", b"\x18FICHIER GUITAR PRO v3.00", ".gtp", "1"),
+            ("powertab.ptb", b"ptab\x03\x00POWERTABDATA", ".ptb", "0"),
+        ]
+        for fname, content, expected_ext, expected_supported in samples:
+            (app.PARTITIONS_DIR / fname).write_bytes(content)
+            resp = self.client.get(f"/api/tab-file?source=local&file={fname}")
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.headers.get("X-Tab-Ext"), expected_ext)
+            self.assertEqual(resp.headers.get("X-AlphaTab-Supported"), expected_supported)
+            self.assertEqual(resp.data, content)
+
+            dl_resp = self.client.get(f"/api/tab-file?source=local&file={fname}&download=1")
+            self.assertEqual(dl_resp.status_code, 200)
+            self.assertIn("attachment", dl_resp.headers.get("Content-Disposition", ""))
+            self.assertIn(fname, dl_resp.headers.get("Content-Disposition", ""))
+
+    @patch("sources.gprotab._fetch_html")
+    @patch("urllib.request.urlopen")
+    def test_gprotab_normalizes_powertab_and_gtp_extensions(self, mock_urlopen, mock_fetch_html):
+        """gprotab.get_song_gp_source normalise correctement Power Tab (.ptb) et .gtp."""
+        from sources import gprotab
+
+        gprotab._cache.clear()
+        mock_fetch_html.return_value = """
+        <table>
+            <tr><td>Band</td><td>Metallica</td></tr>
+            <tr><td>Song</td><td>Orion</td></tr>
+            <tr><td>Tab file type</td><td>Power Tab</td></tr>
+        </table>
+        <a href="/en/tabs/metallica/orion?download">Download</a>
+        """
+        mock_urlopen.side_effect = RuntimeError("Skip binary fetch")
+
+        details = gprotab.get_song_gp_source("/en/tabs/metallica/orion")
+        self.assertEqual(details["ext"], ".ptb")
+
+    def test_myguitarpro_search_and_details_include_ext(self):
+        """myguitarpro expose ext dans search_songs et get_song_gp_source."""
+        from sources import myguitarpro
+
+        orig_mongo = myguitarpro._mongo_collection
+        orig_s3 = myguitarpro._s3_client
+        orig_bucket = myguitarpro._bucket_name
+        try:
+            mock_mongo = MagicMock()
+            mock_s3 = MagicMock()
+            mock_s3.generate_presigned_url.return_value = "https://s3.eu-central-003.backblazeb2.com/b/orion.ptb"
+            myguitarpro.init(mock_mongo, mock_s3, "b")
+
+            mock_cursor = MagicMock()
+            mock_cursor.limit.return_value = [
+                {
+                    "storage_path": "orion.ptb",
+                    "filename": "Metallica - Orion.ptb",
+                    "metadata": {"artist": "Metallica", "title": "Orion", "tracks": []},
+                }
+            ]
+            mock_mongo.find.return_value = mock_cursor
+            mock_mongo.find_one.return_value = {
+                "storage_path": "orion.ptb",
+                "filename": "Metallica - Orion.ptb",
+                "metadata": {"artist": "Metallica", "title": "Orion", "tracks": []},
+            }
+
+            hits = myguitarpro.search_songs("Orion")
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["ext"], ".ptb")
+
+            details = myguitarpro.get_song_gp_source("orion.ptb")
+            self.assertEqual(details["ext"], ".ptb")
+        finally:
+            myguitarpro.init(orig_mongo, orig_s3, orig_bucket)
+
+
 if __name__ == "__main__":
     unittest.main()

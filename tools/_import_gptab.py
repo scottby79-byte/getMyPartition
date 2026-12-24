@@ -30,7 +30,7 @@ DB_NAME         = os.getenv("MONGO_DBNAME", "GetMyPartition")
 COLLECTION_NAME = os.getenv("MONGO_COLLECTION_GPTAB_NAME", "GuitarProTab")
 
 # Chemin vers le dossier racine contenant vos sous-dossiers et fichiers .gp*
-LOCAL_ROOT_DIR = Path("/media/florent/Data/Florent_data/Mes Medias/Guitar_Pro/guitare-et-couleurs.com")
+LOCAL_ROOT_DIR = Path("/media/florent/Data/Florent_data/Mes Medias/Guitar_Pro/toImport")
 
 # Initialisation des clients
 if not all([S3_URL, S3_KEY_ID, S3_KEY, BUCKET_NAME]):

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Application Web & API REST pour l'extraction de partitions Guitar Pro (.gp / .gp5 / .gp4 / .gp3 / .gpx).
+Application Web & API REST pour l'extraction de partitions Guitar Pro et PowerTab
+(.gp / .gp3 / .gp4 / .gp5 / .gpx / .gtp / .ptb).
 Compatible WSGI (Gunicorn en production, Flask dev server en local).
 
 Architecture multi-sources :
@@ -43,6 +44,23 @@ _ALLOWED_GP_HOSTS = {
     "gprotab.net",
     "www.gprotab.net",
 }
+
+SUPPORTED_TAB_EXTENSIONS = (".gp", ".gp3", ".gp4", ".gp5", ".gpx", ".gtp", ".ptb")
+LOCAL_TAB_EXTENSIONS = set(SUPPORTED_TAB_EXTENSIONS) | {".mid", ".midi"}
+_GP_COMPATIBLE_MAGIC = (
+    b"FICHIER GUITAR PRO v3",
+    b"FICHIER GUITAR PRO v4",
+    b"FICHIER GUITAR PRO L4",
+    b"FICHIER GUITAR PRO v5",
+    b"BCFZ",
+    b"BCFS",
+    b"PK\x03\x04",
+)
+_GP_LEGACY_MAGIC = (
+    b"FICHIER GUITARE PRO v1",
+    b"FICHIER GUITAR PRO v1",
+    b"FICHIER GUITAR PRO v2",
+)
 
 
 load_dotenv()
@@ -259,6 +277,59 @@ def _parse_id(song_id: str, source_id: str):
     return song_id
 
 
+def _resolve_tab_extension(details: dict, source_url: str, song_id: str) -> str:
+    """Résout l'extension normalisée d'une partition parmi les formats supportés."""
+    raw_ext = (details.get("ext") or "").strip().lower()
+    if raw_ext:
+        if not raw_ext.startswith("."):
+            raw_ext = f".{raw_ext}"
+        if raw_ext in SUPPORTED_TAB_EXTENSIONS:
+            return raw_ext
+
+    url_path = urllib.parse.urlparse(source_url).path
+    path_ext = Path(url_path).suffix.lower()
+    if path_ext in SUPPORTED_TAB_EXTENSIONS:
+        return path_ext
+
+    lower_url = source_url.lower()
+    for candidate in (".gp5", ".gp4", ".gp3", ".gpx", ".gtp", ".ptb", ".gp"):
+        if candidate in lower_url:
+            return candidate
+
+    song_ext = Path(str(song_id)).suffix.lower()
+    if song_ext in SUPPORTED_TAB_EXTENSIONS:
+        return song_ext
+
+    return raw_ext or path_ext or ".gp"
+
+
+def _build_tab_filename(source, details: dict, ext: str) -> str:
+    """Construit un nom de fichier propre à partir des métadonnées et de l'extension."""
+    artist_clean = source.clean_filename(details.get("artist", ""))
+    title_clean = source.clean_filename(details.get("title", ""))
+    if artist_clean and title_clean:
+        base_name = f"{artist_clean}_{title_clean}"
+    else:
+        base_name = artist_clean or title_clean or "partition"
+    return f"{base_name}{ext}"
+
+
+def _is_alphatab_compatible(content: bytes, ext: str) -> bool:
+    """Indique si le contenu/format est compatible avec le lecteur web alphaTab."""
+    norm_ext = (ext or "").lower()
+    head = content[:64] if content else b""
+
+    if any(sig in head for sig in _GP_COMPATIBLE_MAGIC):
+        return True
+    if head.startswith(b"ptab") or norm_ext == ".ptb":
+        return False
+    if any(sig in head for sig in _GP_LEGACY_MAGIC):
+        return False
+    if norm_ext in (".mid", ".midi"):
+        return False
+    return True
+
+
 def record_search(artist: str, title: str, search_term: str):
     """
     Enregistre la recherche effectuée dans la collection LastSearch de MongoDB.
@@ -471,25 +542,8 @@ def api_download():
         details    = source.get_song_gp_source(parsed_id)
         source_url = details["source_url"]
 
-        # Détection de l'extension
-        url_path = urllib.parse.urlparse(source_url).path
-        ext      = details.get("ext") or Path(url_path).suffix.lower()
-        if not ext:
-            for candidate in [".gp5", ".gp4", ".gp3", ".gpx", ".gp"]:
-                if candidate in source_url.lower():
-                    ext = candidate
-                    break
-            else:
-                # Fallback sur le storage_path MongoDB ou identifiant
-                ext = Path(song_id).suffix.lower() or ".gp"
-
-        artist_clean = source.clean_filename(details.get('artist', ''))
-        title_clean  = source.clean_filename(details.get('title', ''))
-        if artist_clean and title_clean:
-            base_name = f"{artist_clean}_{title_clean}"
-        else:
-            base_name = artist_clean or title_clean or "partition"
-        filename    = f"{base_name}{ext}"
+        ext         = _resolve_tab_extension(details, source_url, song_id)
+        filename    = _build_tab_filename(source, details, ext)
         target_path = PARTITIONS_DIR / filename
 
         # Validation SSRF avant tout téléchargement
@@ -500,6 +554,7 @@ def api_download():
             content, gen_filename = source.get_file_bytes(parsed_id)
             if gen_filename:
                 filename = gen_filename
+                ext = Path(filename).suffix.lower() or ext
                 target_path = PARTITIONS_DIR / filename
             target_path.write_bytes(content)
         else:
@@ -516,6 +571,7 @@ def api_download():
         return jsonify({
             "success":  True,
             "filename": filename,
+            "ext":      ext,
             "path":     str(target_path),
             "details":  details,
         })
@@ -527,15 +583,15 @@ def api_download():
 def api_local_files():
     """Liste les fichiers de partitions présents dans le dossier de téléchargement."""
     try:
-        gp_extensions = {".gp", ".gp5", ".gp4", ".gp3", ".gpx", ".mid", ".midi"}
         files = [
             {
                 "name":     f.name,
+                "ext":      f.suffix.lower(),
                 "size":     f.stat().st_size,
                 "modified": f.stat().st_mtime,
             }
             for f in PARTITIONS_DIR.glob("*.*")
-            if f.suffix.lower() in gp_extensions
+            if f.suffix.lower() in LOCAL_TAB_EXTENSIONS
         ]
         files.sort(key=lambda x: x["modified"], reverse=True)
         return jsonify({"success": True, "files": files})
@@ -579,12 +635,17 @@ def api_tab_file():
         target = _safe_resolve_in_dir(PARTITIONS_DIR, filename)
         if target is None:
             return jsonify({"success": False, "error": "Fichier local introuvable"}), 404
-        return send_file(
-            str(target),
+        ext = target.suffix.lower()
+        content = target.read_bytes()
+        resp = send_file(
+            io.BytesIO(content),
             mimetype="application/octet-stream",
             as_attachment=is_download,
             download_name=target.name,
         )
+        resp.headers["X-Tab-Ext"] = ext
+        resp.headers["X-AlphaTab-Supported"] = "1" if _is_alphatab_compatible(content, ext) else "0"
+        return resp
 
     song_id = request.args.get("id", "").strip()
     if not song_id:
@@ -609,24 +670,12 @@ def api_tab_file():
                 content, gen_filename = source.get_file_bytes(parsed_id)
                 if gen_filename:
                     filename = gen_filename
-            else:
-                url_path = urllib.parse.urlparse(source_url).path
-                ext = details.get("ext") or Path(url_path).suffix.lower()
-                if not ext:
-                    for candidate in [".gp5", ".gp4", ".gp3", ".gpx", ".gp"]:
-                        if candidate in source_url.lower():
-                            ext = candidate
-                            break
-                    else:
-                        ext = Path(song_id).suffix.lower() or ".gp"
-
-                artist_clean = source.clean_filename(details.get('artist', ''))
-                title_clean  = source.clean_filename(details.get('title', ''))
-                if artist_clean and title_clean:
-                    base_name = f"{artist_clean}_{title_clean}"
                 else:
-                    base_name = artist_clean or title_clean or "partition"
-                filename = f"{base_name}{ext}"
+                    ext = _resolve_tab_extension(details, source_url, song_id)
+                    filename = _build_tab_filename(source, details, ext)
+            else:
+                ext = _resolve_tab_extension(details, source_url, song_id)
+                filename = _build_tab_filename(source, details, ext)
 
                 req_headers = {"User-Agent": getattr(source, "USER_AGENT", "GetMyPartition/1.0")}
                 if hasattr(source, "REFERER") and source.REFERER:
@@ -641,12 +690,16 @@ def api_tab_file():
                 with urllib.request.urlopen(req, timeout=20) as resp:
                     content = resp.read()
 
-        return send_file(
+        ext = Path(filename).suffix.lower()
+        resp = send_file(
             io.BytesIO(content),
             mimetype="application/octet-stream",
             as_attachment=is_download,
             download_name=filename,
         )
+        resp.headers["X-Tab-Ext"] = ext
+        resp.headers["X-AlphaTab-Supported"] = "1" if _is_alphatab_compatible(content, ext) else "0"
+        return resp
     except Exception as e:
         return jsonify({"success": False, "error": f"Impossible de charger la partition : {str(e)}"}), 500
 

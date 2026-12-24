@@ -253,7 +253,7 @@ def get_file_bytes(song_id: int | str) -> tuple[bytes, str]:
 def download_gp_file(source_url: str, output_path: Path) -> Path:
     """Télécharge ou génère le fichier Guitar Pro vers output_path."""
     # 1. Si l'URL pointe directement vers un binaire (.gp, .gp5...)
-    if str(source_url).endswith((".gp", ".gp5", ".gp4", ".gp3", ".gpx")):
+    if str(source_url).endswith((".gp", ".gp3", ".gp4", ".gp5", ".gpx", ".gtp", ".ptb")):
         try:
             req = urllib.request.Request(
                 source_url,

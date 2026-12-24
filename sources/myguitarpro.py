@@ -215,11 +215,13 @@ def search_songs(query: str) -> list[dict]:
     results = []
     for doc in cursor:
         meta = doc.get("metadata", {})
+        ext = Path(doc.get("filename") or doc["storage_path"]).suffix.lower()
         results.append({
             "songId": doc["storage_path"],   # sert d'identifiant unique
             "artist": meta.get("artist", ""),
             "title":  meta.get("title",  ""),
             "album":  meta.get("album",  ""),
+            "ext":    ext,
             "source": SOURCE_ID,
             "tracks": meta.get("tracks", []) if meta else [],
         })
@@ -251,10 +253,13 @@ def get_song_gp_source(song_id: str) -> dict:
     if not signed_url:
         raise RuntimeError(f"Impossible de générer l'URL présignée pour : {storage_path!r}")
 
+    ext = Path(doc.get("filename") or storage_path).suffix.lower() or ".gp"
+
     return {
         "song_id":    storage_path,
         "artist":     meta.get("artist", ""),
         "title":      meta.get("title",  ""),
+        "ext":        ext,
         "source_url": signed_url,
         "source":     SOURCE_ID,
         "tracks":     meta.get("tracks", []),

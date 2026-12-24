@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Source : GProTab (https://gprotab.net/).
-Fournit des tablatures Guitar Pro (.gp, .gp3, .gp4, .gp5, .gpx) issues du catalogue communautaire GProTab.
+Fournit des tablatures Guitar Pro & PowerTab (.gp, .gp3, .gp4, .gp5, .gpx, .gtp, .ptb) issues du catalogue communautaire GProTab.
 
 Expose l'interface commune du package `sources` :
   - SOURCE_ID   : str
@@ -250,7 +250,12 @@ def get_song_gp_source(song_id: str) -> dict:
     type_m = re.search(r'<td>Tab file type</td>\s*<td>(.*?)</td>', page_html, re.I | re.DOTALL)
     if type_m:
         raw_ext = re.sub(r'<[^>]*>', '', type_m.group(1)).strip().lower()
-        ext = f".{raw_ext}" if not raw_ext.startswith(".") else raw_ext
+        if "powertab" in raw_ext or "power tab" in raw_ext or raw_ext == "ptb":
+            ext = ".ptb"
+        elif re.fullmatch(r'\.?(gp[345x]?|gtp|ptb)', raw_ext):
+            ext = f".{raw_ext.lstrip('.')}"
+        else:
+            ext = ".gp5"
     else:
         ext = ".gp5"
 
